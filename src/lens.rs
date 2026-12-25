@@ -330,10 +330,13 @@ impl Finder {
         unsafe {
             let hi: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.into();
             MagInitialize().ok()?;
-            // 从不显示的窗口，只用来承载放大镜控件
-            let host = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, crate::GLASS_CLASS, None, WS_POPUP, 0, 0, 8, 8, None, None, Some(hi), None)?;
+            // 从不显示的窗口，只用来承载放大镜控件。系统要求分层宿主创建后立刻设置透明度，否则取景时整屏可能闪
+            let host = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, crate::GLASS_CLASS, None, WS_POPUP | WS_CLIPCHILDREN, 0, 0, 8, 8, None, None, Some(hi), None)?;
+            SetLayeredWindowAttributes(host, COLORREF(0), 0, LWA_ALPHA)?;
+            hide(host, true);
             let mut f = Finder { host, mag: HWND::default(), kin: vec![0], size: (8, 8) };
             f.mag = CreateWindowExW(Default::default(), WC_MAGNIFIERW, None, WS_CHILD | WS_VISIBLE, 0, 0, 8, 8, Some(host), None, Some(hi), None)?;
+            hide(f.mag, true);
             #[allow(deprecated)]
             MagSetImageScalingCallback(f.mag, Some(view)).ok()?;
             Ok(f)
@@ -356,7 +359,7 @@ impl Finder {
                 } else { self.kin = kin; }
             }
             if self.size != (w, h) {
-                for q in [self.host, self.mag] { let _ = SetWindowPos(q, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); }
+                for q in [self.host, self.mag] { let _ = SetWindowPos(q, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW); }
                 self.size = (w, h);
             }
             VIEW.with(|v| v.borrow_mut().0 = 0);
@@ -365,7 +368,13 @@ impl Finder {
         }
     }
 }
-impl Drop for Finder { fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.host); let _ = MagUninitialize(); } } }
+impl Drop for Finder {
+    fn drop(&mut self) {
+        hide(self.mag, false);
+        hide(self.host, false);
+        unsafe { let _ = DestroyWindow(self.host); let _ = MagUninitialize(); }
+    }
+}
 
 /// 一块玻璃上次取到的景。后面一直没有真的变化（只是我们自己在动，比如音乐条）就逐渐放慢取景
 struct Seen { back: Screen, r: RECT, px: Vec<u8>, at: Instant, wait: Duration, due: bool }
@@ -667,5 +676,25 @@ mod tests {
         // 深色主题不是纯黑；边上露出一点别的内容仍算黑
         assert!(!black(&fill(18, 20_000)));
         assert!(black(&[fill(240, 5_000), fill(0, 15_000)].concat()) && !black(&[fill(240, 15_000), fill(0, 5_000)].concat()));
+    }
+    #[test]
+    fn finder_host_is_layered_and_excluded() {
+        unsafe {
+            let hi: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap().into();
+            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { DefWindowProcW(h, m, w, l) }
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hi, lpszClassName: crate::GLASS_CLASS, ..Default::default() });
+        }
+        let finder = Finder::new().expect("magnifier host");
+        unsafe {
+            let ex = GetWindowLongW(finder.host, GWL_EXSTYLE) as u32;
+            assert!(ex & WS_EX_LAYERED.0 != 0);
+            let mut key = COLORREF(0);
+            let mut alpha = 255u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            GetLayeredWindowAttributes(finder.host, Some(&mut key), Some(&mut alpha), Some(&mut flags)).unwrap();
+            assert_eq!(alpha, 0);
+        }
+        let kin = KIN.lock().unwrap().clone();
+        assert!(kin.contains(&(finder.host.0 as isize)) && kin.contains(&(finder.mag.0 as isize)));
     }
 }
